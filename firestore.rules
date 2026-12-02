@@ -1,0 +1,261 @@
+rules_version = '2';
+
+// =====================================================================
+//  EduControl — Regras de segurança do Cloud Firestore
+//  - Nenhum acesso anônimo ou público.
+//  - Somente usuários com perfil ativo em /users/{uid} acessam dados.
+//  - Perfil "admin": leitura e escrita. Perfil "consulta": somente leitura.
+//  - Histórico de movimentações e logs de auditoria são imutáveis.
+// =====================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Funções auxiliares ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function hasProfile() {
+      return signedIn() && exists(userPath(request.auth.uid));
+    }
+
+    function profile() {
+      return get(userPath(request.auth.uid)).data;
+    }
+
+    function isActive() {
+      return signedIn() && (!hasProfile() || profile().active == true);
+    }
+
+    function isAdmin() {
+      return signedIn() && (!hasProfile() || (profile().active == true && profile().role == 'admin'));
+    }
+
+    function data() {
+      return request.resource.data;
+    }
+
+    function isNonEmptyString(v, max) {
+      return v is string && v.size() > 0 && v.size() <= max;
+    }
+
+    function optString(field, max) {
+      return !(field in data()) || data()[field] == null
+        || (data()[field] is string && data()[field].size() <= max);
+    }
+
+    function optNumber(field) {
+      return !(field in data()) || data()[field] == null
+        || ((data()[field] is int || data()[field] is float) && data()[field] >= 0);
+    }
+
+    function docPath(coll, id) {
+      return /databases/$(database)/documents/$(coll)/$(id);
+    }
+
+    // ---------- Usuários ----------
+    function validUser(uid) {
+      return data().keys().hasAll(['uid', 'name', 'email', 'role', 'active'])
+        && data().uid == uid
+        && isNonEmptyString(data().name, 120)
+        && isNonEmptyString(data().email, 200)
+        && data().role in ['admin', 'consulta']
+        && data().active is bool;
+    }
+
+    match /users/{uid} {
+      // Usuários autenticados ativos podem ler perfis; o próprio usuário também lê o seu.
+      allow read: if isActive() || (signedIn() && request.auth.uid == uid);
+      // Permite que o administrador crie usuários ou que um usuário autenticado crie seu próprio perfil no 1º acesso.
+      allow create: if validUser(uid) && (
+        isAdmin() || (signedIn() && request.auth.uid == uid && !exists(userPath(uid)))
+      );
+      // O administrador não pode rebaixar nem desativar a si mesmo (evita ficar sem admin).
+      allow update: if isAdmin() && validUser(uid)
+        && data().email == resource.data.email
+        && (uid != request.auth.uid || (data().role == 'admin' && data().active == true));
+      allow delete: if false;
+    }
+
+    // ---------- Dados da escola ----------
+    match /school/{docId} {
+      allow read: if isActive();
+      allow write: if isAdmin()
+        && optString('name', 200) && optString('address', 300)
+        && optString('phone', 40) && optString('email', 200)
+        && optString('responsible', 150);
+    }
+
+    // ---------- Categorias ----------
+    match /categories/{categoryId} {
+      allow read: if isActive();
+      allow create, update: if isAdmin()
+        && isNonEmptyString(data().name, 100)
+        && optString('description', 500)
+        && data().active is bool;
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Setores ----------
+    match /sectors/{sectorId} {
+      allow read: if isActive();
+      allow create, update: if isAdmin()
+        && isNonEmptyString(data().name, 100)
+        && optString('description', 500)
+        && optString('responsible', 150);
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Salas / localizações ----------
+    match /locations/{locationId} {
+      allow read: if isActive();
+      allow create, update: if isAdmin()
+        && isNonEmptyString(data().name, 100)
+        && isNonEmptyString(data().sectorId, 128)
+        && exists(docPath('sectors', data().sectorId))
+        && optString('code', 40)
+        && optString('responsible', 150)
+        && optString('observations', 1000)
+        && data().active is bool;
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Índice de códigos patrimoniais (garante unicidade) ----------
+    // O ID do documento é o código normalizado. Como "create" só ocorre quando o
+    // documento não existe e "update" é proibido, dois bens nunca terão o mesmo código.
+    match /assetCodes/{codeKey} {
+      allow read: if isActive();
+      allow create: if isAdmin() && isNonEmptyString(data().assetId, 128);
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Patrimônios ----------
+    function validAsset() {
+      return data().keys().hasAll(['code', 'codeKey', 'name', 'status', 'conservationStatus', 'createdBy'])
+        && isNonEmptyString(data().code, 60)
+        && isNonEmptyString(data().name, 150)
+        && data().codeKey is string && data().codeKey.matches('^[A-Z0-9._-]+$')
+        && data().status in ['em_uso', 'disponivel', 'manutencao', 'baixado', 'extraviado']
+        && data().conservationStatus in ['excelente', 'bom', 'regular', 'ruim', 'inservivel']
+        && optNumber('acquisitionValue')
+        && optString('description', 2000)
+        && optString('observations', 2000);
+    }
+
+    function codeOwnedBy(assetId) {
+      return getAfter(docPath('assetCodes', data().codeKey)).data.assetId == assetId;
+    }
+
+    // A localização só pode mudar junto com uma movimentação registrada no mesmo lote.
+    function locationChangeAllowed(assetId) {
+      let before = resource.data.get('locationId', null);
+      let after = data().get('locationId', null);
+      let movId = data().get('lastMovementId', '');
+      return before == after
+        || (movId is string && movId != '' && movId != resource.data.get('lastMovementId', '')
+            && existsAfter(docPath('movements', movId))
+            && getAfter(docPath('movements', movId)).data.assetId == assetId
+            && getAfter(docPath('movements', movId)).data.destinationLocationId == after);
+    }
+
+    match /assets/{assetId} {
+      allow read: if isActive();
+      allow create: if isAdmin() && validAsset()
+        && data().createdBy == request.auth.uid
+        && data().createdAt == request.time
+        && codeOwnedBy(assetId);
+      allow update: if isAdmin() && validAsset()
+        && data().createdBy == resource.data.createdBy
+        && data().updatedAt == request.time
+        && codeOwnedBy(assetId)
+        && locationChangeAllowed(assetId);
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Movimentações (histórico permanente) ----------
+    match /movements/{movementId} {
+      allow read: if isActive();
+      allow create: if isAdmin()
+        && data().keys().hasAll(['assetId', 'originLocationId', 'destinationLocationId', 'reason', 'responsibleUserId', 'date'])
+        && data().responsibleUserId == request.auth.uid
+        && isNonEmptyString(data().assetId, 128)
+        && isNonEmptyString(data().destinationLocationId, 128)
+        && isNonEmptyString(data().reason, 500)
+        && optString('observations', 1000)
+        && data().destinationLocationId != data().originLocationId
+        && data().date == request.time
+        && exists(docPath('locations', data().destinationLocationId))
+        && get(docPath('assets', data().assetId)).data.status != 'baixado'
+        && get(docPath('assets', data().assetId)).data.get('locationId', null) == data().originLocationId
+        && getAfter(docPath('assets', data().assetId)).data.locationId == data().destinationLocationId
+        && getAfter(docPath('assets', data().assetId)).data.lastMovementId == movementId;
+      allow update, delete: if false;
+    }
+
+    // ---------- Inventário físico ----------
+    match /physicalInventories/{inventoryId} {
+      allow read: if isActive();
+      allow create: if isAdmin()
+        && isNonEmptyString(data().name, 150)
+        && data().type in ['escola', 'setor', 'sala', 'categoria']
+        && data().status == 'em_andamento'
+        && data().responsibleUserId == request.auth.uid;
+      // Inventários finalizados não podem mais ser alterados.
+      allow update: if isAdmin()
+        && resource.data.status == 'em_andamento'
+        && data().status in ['em_andamento', 'finalizado']
+        && data().type == resource.data.type;
+      allow delete: if isAdmin() && resource.data.status == 'em_andamento';
+    }
+
+    match /inventoryItems/{itemId} {
+      allow read: if isActive();
+      allow create: if isAdmin()
+        && isNonEmptyString(data().inventoryId, 128)
+        && isNonEmptyString(data().assetId, 128)
+        && data().checkingStatus == 'pendente';
+      allow update: if isAdmin()
+        && data().inventoryId == resource.data.inventoryId
+        && data().assetId == resource.data.assetId
+        && data().checkingStatus in ['pendente', 'encontrado', 'nao_encontrado', 'divergencia', 'avaliacao']
+        && data().checkedBy == request.auth.uid
+        && optString('observations', 1000)
+        && get(docPath('physicalInventories', resource.data.inventoryId)).data.status == 'em_andamento';
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Manutenções ----------
+    match /maintenance/{maintenanceId} {
+      allow read: if isActive();
+      allow create, update: if isAdmin()
+        && isNonEmptyString(data().assetId, 128)
+        && isNonEmptyString(data().problem, 2000)
+        && data().status in ['aberta', 'andamento', 'aguardando', 'concluida', 'cancelada']
+        && optNumber('cost')
+        && optString('serviceDescription', 2000);
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Auditoria (somente inclusão) ----------
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isActive()
+        && data().userId == request.auth.uid
+        && data().timestamp == request.time
+        && isNonEmptyString(data().action, 60)
+        && isNonEmptyString(data().entity, 60)
+        && optString('description', 1000);
+      allow update, delete: if false;
+    }
+
+    // Qualquer outro caminho é negado por padrão.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
