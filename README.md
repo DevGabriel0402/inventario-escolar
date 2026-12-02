@@ -80,7 +80,18 @@ Acesse `http://localhost:5173` e faça login com o administrador criado no passo
 
 ---
 
-## 5. Publicar Gratuitamente (Firebase Hosting)
+## 5. Publicar Gratuitamente (Vercel ou Firebase Hosting)
+
+### Opção A — Vercel (recomendado com GitHub)
+
+O arquivo `vercel.json` já está configurado com *rewrite* SPA (`/(.*) -> /index.html`) para evitar erro **404 ao atualizar a página (F5)** em qualquer rota.
+
+1. No painel da [Vercel](https://vercel.com/), importe o repositório do GitHub.
+2. Em **Environment Variables**, adicione todas as variáveis do arquivo `.env.example` (`VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_MEASUREMENT_ID`).
+3. Clique em **Deploy**.
+4. No **Firebase Console → Authentication → Settings → Domínios autorizados**, adicione o domínio gerado pela Vercel (ex.: `seu-projeto.vercel.app`).
+
+### Opção B — Firebase Hosting
 
 ```bash
 # Fazer login na CLI do Firebase (caso ainda não tenha feito)
